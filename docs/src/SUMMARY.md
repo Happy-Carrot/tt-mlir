@@ -46,6 +46,7 @@
   - [TTNN Dialect Guidelines](./ttnn-dialect-guidelines.md)
 - [Adding an op](./adding-an-op.md)
   - [Adding constraints/runtime APIs](./ttnn-op-constraints.md)
+  - [BatchNorm 端到端教程](./adding-an-op-batchnorm-tutorial.md)
 - [Decomposing an op in TTIR](./decomposing-an-op-in-ttir.md)
 - [Docs & Doxygen](./docs.md)
 - [Specifications](./specs/specs.md)
