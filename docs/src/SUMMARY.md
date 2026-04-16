@@ -46,6 +46,7 @@
   - [TTNN Dialect Guidelines](./ttnn-dialect-guidelines.md)
 - [Adding an op](./adding-an-op.md)
   - [Adding constraints/runtime APIs](./ttnn-op-constraints.md)
+  - [Extending an op: Attributes, Verify & Tests](./tutorial-matmul-extend.md)
 - [Decomposing an op in TTIR](./decomposing-an-op-in-ttir.md)
 - [Docs & Doxygen](./docs.md)
 - [Specifications](./specs/specs.md)
