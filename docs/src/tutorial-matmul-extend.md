@@ -259,7 +259,7 @@ public:
         adaptor.getTransposeB(),
         adaptor.getAlpha(),            // <-- pass the new attribute
         /*matmul_program_config=*/nullptr,
-        /*activation=*/nullptr);
+        /*activation=*/nullptr);   // nullptr for OptionalAttr means "absent"
 
     if (auto attr = op->getAttr("ttcore.weight_dtype")) {
       newOp->setAttr("ttcore.weight_dtype", attr);
@@ -329,7 +329,7 @@ module {
 
 // -----
 
-// Test: alpha with negative value (valid, alpha just needs to be non-zero and finite).
+// Test: alpha with negative value (valid — alpha must be non-zero and finite, but can be negative).
 module {
   func.func @matmul_negative_alpha(%arg0: tensor<64x128xbf16>, %arg1: tensor<128x96xbf16>) -> tensor<64x96xbf16> {
     // CHECK: "ttnn.matmul"
@@ -387,6 +387,7 @@ module {
 // -----
 
 // Test: alpha = infinity should be rejected.
+// Note: 0x7F800000 is the IEEE 754 hex representation of positive infinity for f32.
 module {
   func.func @matmul_alpha_inf(%arg0: tensor<64x128xbf16>, %arg1: tensor<128x96xbf16>) -> tensor<64x96xbf16> {
     // CHECK: error: 'ttir.matmul' op alpha must be a finite number
