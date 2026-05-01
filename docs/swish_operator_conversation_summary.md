@@ -1,76 +1,261 @@
 # Swish / Swish_Beta 算子添加对话整理
 
-> 说明：本文档整理了本页对话中的关键结论、实施方案、补丁蓝图、验证建议与最终可交付产出。
+> 说明：本文档整理本页对话中的关键结论、实施方案、可直接粘贴的代码草稿、负测模板与编译验证步骤。
 
 ## 1. 目标与背景
 
-- 用户目标：梳理仓库支持的算子、给出新增算子练手建议，并以 **swish** 为例输出端到端新增教程。
-- 关键澄清：仓库中已存在 `silu`（即常见定义的 swish：`x * sigmoid(x)`），因此建议以 `swish_beta`（`x * sigmoid(beta*x)`）作为新增变体进行练手与落地。
+- 用户目标：梳理仓库支持算子，并以 **swish** 为例输出端到端新增教程。
+- 关键澄清：仓库已存在 `silu`（`x * sigmoid(x)`）；因此新增练手建议使用 `swish_beta`（`x * sigmoid(beta * x)`）。
 
-## 2. 仓库支持算子与范围认知
+---
 
-- 对话中基于 `TTNNOps.td` 进行了算子清点（TTNN ODS 层）。
-- 明确“已定义算子”与“端到端后端完全支持”并不总是等价，需结合 lowering/runtime/测试路径确认。
+## 2. 端到端实施清单（9 步）
 
-## 3. 端到端新增算子流程（以 swish_beta 为模板）
+1. TTIR ODS：新增 `TTIR_SwishBetaOp`
+2. TTNN ODS：新增 `TTNN_SwishBetaOp`
+3. TTIR -> TTNN：注册 conversion pattern
+4. TTNN OpModel：新增 `getOpConstraints/getOpRuntime`
+5. TTNN -> EmitC：注册转换 pattern
+6. Flatbuffer：扩展 `EltwiseUnaryOpType` 与序列化
+7. Runtime：在 unary switch 中新增 `SwishBeta`
+8. Dialect 测试：新增正向/负向 mlir
+9. Silicon/EmitC 测试：补齐端到端路径
 
-对话形成了统一的 9 步主线：
+---
 
-1. **TTIR 定义**：在 `TTIROps.td` 新增 `TTIR_SwishBetaOp`。
-2. **TTNN 定义**：在 `TTNNOps.td` 新增 `TTNN_SwishBetaOp`。
-3. **TTIR->TTNN 转换**：在 `TTIRToTTNN.cpp` 注册 pattern。
-4. **TTNN OpModel**：补充 `getOpConstraints/getOpRuntime`（先复用 unary helper）。
-5. **TTNN->EmitC**：注册 EmitC 转换 pattern。
-6. **Flatbuffer Schema + 序列化**：扩展 `EltwiseUnaryOpType` 与 `TTNNToFlatbuffer.cpp` 分发。
-7. **Runtime 执行**：在 unary runtime switch 新增 `SwishBeta` 分支。
-8. **Dialect/Compiler 测试**：新增正向与负向 mlir 测试。
-9. **Silicon/EmitC 测试**：补齐端到端执行路径。
+## 3. 可直接粘贴的首批代码草稿（来自对话）
 
-## 4. 已产出的“最小可合入补丁蓝图”要点
+> 说明：以下代码是“对话给出的首批 patch 草稿”，用于快速起步；真实落库前请按编译报错修正 API 细节。
 
-对话中给出了可直接粘贴的首批补丁草稿，覆盖以下文件类型：
+### 3.1 TTIR ODS：`include/ttmlir/Dialect/TTIR/IR/TTIROps.td`
 
-- Dialect ODS：TTIR/TTNN
-- Conversion：TTIRToTTNN、TTNNToEmitC
-- OpModel Interface：TTNN
-- Flatbuffer：`eltwise.fbs` + `TTNNToFlatbuffer.cpp`
-- Runtime：`runtime/lib/ttnn/operations/eltwise/unary/unary.cpp`
-- Tests：Dialect/EmitC/Silicon 路径
+```tablegen
+def TTIR_SwishBetaOp : TTIR_ElementwiseUnaryWithFloatParameterOp<"swish_beta"> {
+  let summary = "Elementwise Swish-Beta operation.";
+  let description = [{
+    Computes y = x * sigmoid(beta * x), where beta is a float attribute.
+  }];
+  let hasVerifier = 1;
+}
+```
 
-## 5. Verifier 方案（重点）
+### 3.2 TTNN ODS：`include/ttmlir/Dialect/TTNN/IR/TTNNOps.td`
 
-用户追加要求后，对话收敛为：
+```tablegen
+def TTNN_SwishBetaOp : TTNN_ElementwiseUnaryWithFloatParameterOp<"swish_beta"> {
+  let summary = "Eltwise swish_beta operation.";
+  let description = [{
+    Computes y = x * sigmoid(beta * x), where beta is a float attribute.
+  }];
+  let hasVerifier = 1;
+}
+```
 
-- **TTIR 添加 verifier**：检查 `beta` 非 NaN、非 Inf，并增加阈值限制（如 `abs(beta) <= 10`）。
-- **TTNN 同步 verifier**：防止绕过 TTIR 直接构造 TTNN op 时漏检。
-- **负测**：覆盖 NaN / Inf / 超阈值三类失败场景。
+### 3.3 TTIR->TTNN：`lib/Conversion/TTIRToTTNN/TTIRToTTNN.cpp`
 
-## 6. 测试与构建建议
+```cpp
+ElementwiseUnaryWithFloatParameterOpConversionPattern<ttir::SwishBetaOp,
+                                                       ttnn::SwishBetaOp>,
+```
 
-建议执行顺序：
+### 3.4 TTNN OpModel：`lib/Dialect/TTNN/Interfaces/TTNNOpModelInterface.cpp`
+
+```cpp
+llvm::Expected<op_model::OpConstraints>
+SwishBetaOp::getOpConstraints(const std::vector<TTNNLayoutAttr> &inputs,
+                              const OpConfig &opConfig) {
+  return detail::getUnaryOpConstraints(*this, inputs, opConfig);
+}
+
+llvm::Expected<size_t>
+SwishBetaOp::getOpRuntime(const std::vector<TTNNLayoutAttr> &inputs,
+                          const OpConfig &opConfig) {
+  return detail::getUnaryOpRuntime(*this, inputs, opConfig);
+}
+```
+
+### 3.5 TTNN->EmitC：`lib/Conversion/TTNNToEmitC/TTNNToEmitC.cpp`
+
+```cpp
+ElementwiseUnaryWithFloatParameterOpConversionPattern<
+    mlir::tt::ttnn::SwishBetaOp>,
+```
+
+### 3.6 Flatbuffer 类型：`include/ttmlir/Target/TTNN/operations/eltwise.fbs`
+
+```fbs
+enum EltwiseUnaryOpType: uint32 {
+  // ...
+  Silu,
+  SwishBeta,
+  Hardsigmoid,
+  // ...
+}
+```
+
+### 3.7 Flatbuffer 序列化：`lib/Target/TTNN/TTNNToFlatbuffer.cpp`
+
+```cpp
+} else if constexpr (std::is_same_v<EltwiseUnaryOp, SwishBetaOp>) {
+  type = ::tt::target::ttnn::EltwiseUnaryOpType::SwishBeta;
+  paramsType = ::tt::target::ttnn::EltwiseUnaryOpParams::EltwiseOpWithFloatParams;
+  auto parameter = op.getParameter().convertToFloat();
+  params = ::tt::target::ttnn::CreateEltwiseOpWithFloatParams(*cache.fbb, parameter).Union();
+}
+
+if (auto swishBetaOp = dyn_cast<SwishBetaOp>(op); swishBetaOp) {
+  return createOperation(cache, createEltwiseUnaryOp(cache, swishBetaOp),
+                         debugString, locInfo);
+}
+```
+
+### 3.8 Runtime 分发：`runtime/lib/ttnn/operations/eltwise/unary/unary.cpp`
+
+```cpp
+case ::tt::target::ttnn::EltwiseUnaryOpType::SwishBeta: {
+  runEltwiseUnaryWithFloatParameterOp(
+      op, tensorPool,
+      [](const ::ttnn::Tensor &in, float beta,
+         const std::optional<::ttnn::MemoryConfig> &memoryConfig,
+         const std::optional<::ttnn::Tensor> &optionalOutputTensor,
+         const std::optional<::ttnn::CoreRangeSet> &subCoreGrids) {
+        (void)optionalOutputTensor;
+        (void)subCoreGrids;
+        // TODO: 若有直接 API，用 ::ttnn::swish_beta 替换
+        auto scaled = ::ttnn::multiply(in, beta, memoryConfig);
+        auto sig = ::ttnn::sigmoid(scaled, memoryConfig);
+        return ::ttnn::multiply(in, sig, memoryConfig);
+      });
+  break;
+}
+```
+
+---
+
+## 4. Verifier 具体实现草稿（NaN/Inf/阈值）
+
+> 对话后续明确要求：
+> 1) 添加阈值检查；2) TTNN 也要验证。
+
+### 4.1 TTIR verifier（`lib/Dialect/TTIR/IR/TTIROps.cpp`）
+
+```cpp
+::mlir::LogicalResult mlir::tt::ttir::SwishBetaOp::verify() {
+  constexpr double kMaxAbsBeta = 10.0;
+  const double beta = getParameter().getValueAsDouble();
+
+  if (std::isnan(beta)) {
+    return emitOpError() << "parameter `beta` must not be NaN";
+  }
+  if (std::isinf(beta)) {
+    return emitOpError() << "parameter `beta` must be finite (got Inf)";
+  }
+  if (std::abs(beta) > kMaxAbsBeta) {
+    return emitOpError() << "absolute value of `beta` must be <= "
+                         << kMaxAbsBeta << ", but got " << beta;
+  }
+  return success();
+}
+```
+
+### 4.2 TTNN verifier（`lib/Dialect/TTNN/IR/TTNNOps.cpp`）
+
+```cpp
+::mlir::LogicalResult mlir::tt::ttnn::SwishBetaOp::verify() {
+  constexpr double kMaxAbsBeta = 10.0;
+  const double beta = getParameter().getValueAsDouble();
+
+  if (std::isnan(beta)) {
+    return emitOpError() << "parameter `beta` must not be NaN";
+  }
+  if (std::isinf(beta)) {
+    return emitOpError() << "parameter `beta` must be finite (got Inf)";
+  }
+  if (std::abs(beta) > kMaxAbsBeta) {
+    return emitOpError() << "absolute value of `beta` must be <= "
+                         << kMaxAbsBeta << ", but got " << beta;
+  }
+  return success();
+}
+```
+
+---
+
+## 5. 负测 mlir 草稿（来自对话）
+
+### 5.1 TTIR 负测：`test/ttmlir/Dialect/TTIR/eltwise/unary/swish_beta/swish_beta_negative.mlir`
+
+```mlir
+// RUN: not ttmlir-opt --split-input-file %s 2>&1 | FileCheck %s
+
+module {
+  func.func @swish_beta_nan(%arg0: tensor<64x128xf32>) -> tensor<64x128xf32> {
+    // CHECK: error: 'ttir.swish_beta' op parameter `beta` must not be NaN
+    %0 = "ttir.swish_beta"(%arg0) <{parameter = 0x7FC00000 : f32}> : (tensor<64x128xf32>) -> tensor<64x128xf32>
+    return %0 : tensor<64x128xf32>
+  }
+}
+
+// -----
+
+module {
+  func.func @swish_beta_inf(%arg0: tensor<64x128xf32>) -> tensor<64x128xf32> {
+    // CHECK: error: 'ttir.swish_beta' op parameter `beta` must be finite (got Inf)
+    %0 = "ttir.swish_beta"(%arg0) <{parameter = 0x7F800000 : f32}> : (tensor<64x128xf32>) -> tensor<64x128xf32>
+    return %0 : tensor<64x128xf32>
+  }
+}
+
+// -----
+
+module {
+  func.func @swish_beta_threshold(%arg0: tensor<64x128xf32>) -> tensor<64x128xf32> {
+    // CHECK: error: 'ttir.swish_beta' op absolute value of `beta` must be <= 10
+    %0 = "ttir.swish_beta"(%arg0) <{parameter = 100.0 : f32}> : (tensor<64x128xf32>) -> tensor<64x128xf32>
+    return %0 : tensor<64x128xf32>
+  }
+}
+```
+
+### 5.2 TTNN 负测：`test/ttmlir/Dialect/TTNN/eltwise/unary/swish_beta/swish_beta_negative.mlir`
+
+```mlir
+// RUN: not ttmlir-opt --split-input-file %s 2>&1 | FileCheck %s
+
+module {
+  func.func @swish_beta_nan(%arg0: tensor<64x128xf32>) -> tensor<64x128xf32> {
+    // CHECK: error: 'ttnn.swish_beta' op parameter `beta` must not be NaN
+    %0 = "ttnn.swish_beta"(%arg0) <{parameter = 0x7FC00000 : f32}> : (tensor<64x128xf32>) -> tensor<64x128xf32>
+    return %0 : tensor<64x128xf32>
+  }
+}
+```
+
+---
+
+## 6. 编译与验证步骤（对话建议）
 
 1. `source env/activate`
 2. `cmake -G Ninja -B build -DCMAKE_CXX_COMPILER_LAUNCHER=ccache`
 3. `cmake --build build`
-4. `llvm-lit` 先跑新增的 swish_beta 局部测试
-5. `cmake --build build --target check-ttmlir`
-6. `pre-commit run --all-files`
+4. `llvm-lit test/ttmlir/Dialect/TTIR/eltwise/unary/swish_beta/swish_beta_negative.mlir`
+5. `llvm-lit test/ttmlir/Dialect/TTNN/eltwise/unary/swish_beta/swish_beta_negative.mlir`
+6. `cmake --build build --target check-ttmlir`
+7. `pre-commit run --all-files`
 
-## 7. 当前对话产出状态（客观）
+---
 
-- 已完成：方案、蓝图、草稿代码、测试模板、验证步骤、项目简述。
-- 尚未完成：在仓库中真实落库并跑编译/测试（即尚无该功能代码合并结果）。
+## 7. 当前产出状态（客观）
 
-## 8. 可直接复用的项目简述（一句话）
-
-> 新增 `swish_beta` 算子并打通 TTIR/TTNN 定义、转换、序列化、Runtime 与测试链路，同时在 TTIR/TTNN 双侧加入参数鲁棒性校验（NaN/Inf/阈值），以最小改动复用现有 unary-with-float-parameter 模式实现可维护落地。
+- 已完成：方案、蓝图、代码草稿、负测模板、验证步骤、项目简述。
+- 尚未完成：真实落库代码与完整编译/测试日志。
 
 ---
 
 ## 下载说明
 
-该整理文档已保存为：
+文档路径：
 
 - `docs/swish_operator_conversation_summary.md`
 
-你可以直接在仓库中打开或下载该文件。
+可直接在仓库中打开或下载。
